@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Steam Game Picker
+Comment=Pick a game from your Steam library
+Exec=steam-game-picker
+Icon=steam-game-picker
+Terminal=false
+Categories=Game;
+StartupWMClass=steam-game-picker

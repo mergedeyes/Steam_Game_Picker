@@ -1,0 +1,9 @@
+/home/jan/Projekte/Steam_Game_Picker/target/release/deps/epaint_default_fonts-d4b8536c96e4c20a.d: /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/lib.rs /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/special_emojis.rs /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/Hack-Regular.ttf /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/Ubuntu-Light.ttf /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/egui-icons.ttf
+
+/home/jan/Projekte/Steam_Game_Picker/target/release/deps/libepaint_default_fonts-d4b8536c96e4c20a.rmeta: /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/lib.rs /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/special_emojis.rs /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/Hack-Regular.ttf /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/Ubuntu-Light.ttf /home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/egui-icons.ttf
+
+/home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/lib.rs:
+/home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/special_emojis.rs:
+/home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/Hack-Regular.ttf:
+/home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/Ubuntu-Light.ttf:
+/home/jan/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/epaint_default_fonts-0.37.0/src/../fonts/egui-icons.ttf:
