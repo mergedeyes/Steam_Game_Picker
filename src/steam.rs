@@ -14,6 +14,8 @@ const STEAM_DIRS: [&str; 3] = [
 ];
 const STEAMID64_BASE: u64 = 76561197960265728;
 const APPINFO_MAGIC_V29: u32 = 0x07564429;
+/// Since late 2026 Steam splits appinfo into appcache/appinfo/appinfo_00.vdf … appinfo_ff.vdf.
+const APPINFO_MAGIC_SHARD: u32 = 0x0756442a;
 const OWNED_GAMES_URL: &str = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/";
 /// Steam writes small placeholder timestamps (e.g. 86400) for apps it never tracked.
 const MIN_REAL_TIMESTAMP: u64 = 10 * 86400;
@@ -168,46 +170,106 @@ fn classify_os(oslist: &str, steamos: Option<&str>) -> GameOs {
     GameOs { platform, windows: lists("windows"), macos: lists("macos") }
 }
 
-/// Parse appinfo.vdf (format v29) into {appid: (name, lowercase type, OS support)}.
+/// Parse appinfo.vdf (format v29) or one appinfo_XX.vdf shard into {appid: (name, lowercase type, OS support)}.
 pub fn parse_appinfo(data: &[u8]) -> Result<AppInfo, String> {
-    let corrupt = || "Steam's appinfo.vdf couldn't be read. Restarting Steam rewrites it.".to_string();
+    let corrupt = || "Steam's app info cache couldn't be read. Restarting Steam rewrites it.".to_string();
     let mut reader = Reader { data, pos: 0 };
-    let magic = reader.u32().ok_or_else(corrupt)?;
-    if magic != APPINFO_MAGIC_V29 {
-        return Err(format!(
-            "Steam's appinfo.vdf uses a format this app doesn't know yet ({magic:#x}). An update to this app is needed."
-        ));
-    }
-    reader.u32().ok_or_else(corrupt)?;
-    let offset = reader.take(8).ok_or_else(corrupt)?;
-    let strings_offset = u64::from_le_bytes(offset.try_into().unwrap()) as usize;
+    let apps = match reader.u32().ok_or_else(corrupt)? {
+        APPINFO_MAGIC_V29 => parse_appinfo_v29(reader),
+        APPINFO_MAGIC_SHARD => parse_appinfo_shard(reader),
+        magic => {
+            return Err(format!(
+                "Steam's app info cache uses a format this app doesn't know yet ({magic:#x}). An update to this app is needed."
+            ));
+        }
+    };
+    apps.ok_or_else(corrupt)
+}
 
-    let mut table = Reader { data, pos: strings_offset };
-    let count = table.u32().ok_or_else(corrupt)? as usize;
-    let strings: Vec<&[u8]> = data.get(table.pos..).ok_or_else(corrupt)?.split(|&b| b == 0).take(count).collect();
+fn parse_appinfo_v29(mut reader: Reader) -> Option<AppInfo> {
+    reader.u32()?;
+    let strings_offset = u64::from_le_bytes(reader.take(8)?.try_into().unwrap()) as usize;
+    let mut table = Reader { data: reader.data, pos: strings_offset };
+    let count = table.u32()? as usize;
+    let strings = string_table(reader.data.get(table.pos..)?, count);
 
     // infostate, last_updated, access_token, sha1, change_number, binary_sha1
     const ENTRY_HEADER_SIZE: usize = 4 + 4 + 8 + 20 + 4 + 20;
     let mut apps = HashMap::new();
     loop {
-        let appid = reader.u32().ok_or_else(corrupt)?;
+        let appid = reader.u32()?;
         if appid == 0 {
-            return Ok(apps);
+            return Some(apps);
         }
-        let size = reader.u32().ok_or_else(corrupt)? as usize;
-        let end = reader.pos.checked_add(size).ok_or_else(corrupt)?;
-        reader.take(ENTRY_HEADER_SIZE).ok_or_else(corrupt)?;
-        let node = reader.node(&strings, 0).ok_or_else(corrupt)?;
-        if let Some(common) = node.get_path(&["appinfo", "common"])
-            && let Some(name) = common.str("name")
-        {
-            let kind = common.str("type").unwrap_or_default().to_lowercase();
-            let steamos = common.get("steam_deck_compatibility").and_then(|c| c.str("steamos_compatibility"));
-            let os = classify_os(common.str("oslist").unwrap_or_default(), steamos);
-            apps.insert(appid, (name.to_string(), kind, os));
-        }
+        let size = reader.u32()? as usize;
+        let end = reader.pos.checked_add(size)?;
+        reader.take(ENTRY_HEADER_SIZE)?;
+        insert_app(&mut apps, appid, &reader.node(&strings, 0)?);
         reader.pos = end;
     }
+}
+
+/// A shard is a header, an index, a string table, and then each app as a 20-byte hash
+/// followed by its KeyValues. Index entries vary in length, so the index is skipped and
+/// the apps are read back to back, taking the appid from each app's own KeyValues.
+fn parse_appinfo_shard(mut reader: Reader) -> Option<AppInfo> {
+    // version, shard number, shard count, app count
+    reader.take(4 * 4)?;
+    let index_size = reader.u32()? as usize;
+    let string_count = reader.u32()? as usize;
+    let strings_size = reader.u32()? as usize;
+    let data_size = reader.u32()? as usize;
+    reader.take(8)?;
+    reader.take(index_size)?;
+    let strings = string_table(reader.take(strings_size)?, string_count);
+
+    let mut data = Reader { data: reader.take(data_size)?, pos: 0 };
+    let mut apps = HashMap::new();
+    while data.pos < data.data.len() {
+        data.take(20)?;
+        let node = data.node(&strings, 0)?;
+        if let Some(appid) = node.get("appinfo").and_then(|a| a.str("appid")).and_then(|id| id.parse().ok()) {
+            insert_app(&mut apps, appid, &node);
+        }
+    }
+    Some(apps)
+}
+
+fn string_table(bytes: &[u8], count: usize) -> Vec<&[u8]> {
+    bytes.split(|&b| b == 0).take(count).collect()
+}
+
+fn insert_app(apps: &mut AppInfo, appid: u32, node: &Node) {
+    if let Some(common) = node.get_path(&["appinfo", "common"])
+        && let Some(name) = common.str("name")
+    {
+        let kind = common.str("type").unwrap_or_default().to_lowercase();
+        let steamos = common.get("steam_deck_compatibility").and_then(|c| c.str("steamos_compatibility"));
+        let os = classify_os(common.str("oslist").unwrap_or_default(), steamos);
+        apps.insert(appid, (name.to_string(), kind, os));
+    }
+}
+
+/// Every app Steam has metadata for: from the shards in appcache/appinfo/ if there are any,
+/// otherwise from appcache/appinfo.vdf, which older Steam versions write.
+fn load_appinfo(steam_dir: &Path) -> Result<AppInfo, String> {
+    let is_shard = |path: &PathBuf| {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        name.starts_with("appinfo_") && name.ends_with(".vdf")
+    };
+    let shards: Vec<PathBuf> = fs::read_dir(steam_dir.join("appcache/appinfo"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(is_shard)
+        .collect();
+    let paths = if shards.is_empty() { vec![steam_dir.join("appcache/appinfo.vdf")] } else { shards };
+    let mut apps = AppInfo::new();
+    for path in paths {
+        let bytes = fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+        apps.extend(parse_appinfo(&bytes)?);
+    }
+    Ok(apps)
 }
 
 fn load_installed(steam_dir: &Path) -> HashSet<u32> {
@@ -337,9 +399,7 @@ pub fn load_library(override_dir: Option<&Path>, api_key: Option<&str>) -> Resul
         }
     });
 
-    let appinfo_path = steam_dir.join("appcache/appinfo.vdf");
-    let appinfo_bytes = fs::read(&appinfo_path).map_err(|e| format!("Couldn't read {}: {e}", appinfo_path.display()))?;
-    let appinfo = parse_appinfo(&appinfo_bytes)?;
+    let appinfo = load_appinfo(&steam_dir)?;
     let stats = load_local_stats(&user_dir)?;
     let games = build_library(&appinfo, &stats, &load_installed(&steam_dir), &load_hidden(&user_dir), owned.as_ref());
     Ok(Library { games, steam_dir, warning })
@@ -356,40 +416,51 @@ pub mod tests {
         build_appinfo_with_platforms(&apps)
     }
 
-    fn build_appinfo_with_platforms(apps: &[TestApp]) -> Vec<u8> {
-        let strings = ["appinfo", "common", "name", "type", "appid", "oslist", "steam_deck_compatibility", "steamos_compatibility"];
+    const TEST_STRINGS: [&str; 8] = ["appinfo", "common", "name", "type", "appid", "oslist", "steam_deck_compatibility", "steamos_compatibility"];
+
+    /// One app's binary KeyValues, keyed by indices into TEST_STRINGS.
+    fn app_kv(&(appid, name, kind, oslist, steamos): &TestApp) -> Vec<u8> {
         let key = |kind: u8, name: &str| {
             let mut bytes = vec![kind];
-            let index = strings.iter().position(|s| *s == name).unwrap() as i32;
+            let index = TEST_STRINGS.iter().position(|s| *s == name).unwrap() as i32;
             bytes.extend(index.to_le_bytes());
             bytes
         };
+        let mut kv = key(0, "appinfo");
+        kv.extend(key(2, "appid"));
+        kv.extend((appid as i32).to_le_bytes());
+        kv.extend(key(0, "common"));
+        kv.extend(key(1, "name"));
+        kv.extend(name.as_bytes());
+        kv.push(0);
+        kv.extend(key(1, "type"));
+        kv.extend(kind.as_bytes());
+        kv.push(0);
+        if let Some(oslist) = oslist {
+            kv.extend(key(1, "oslist"));
+            kv.extend(oslist.as_bytes());
+            kv.push(0);
+        }
+        if let Some(steamos) = steamos {
+            kv.extend(key(0, "steam_deck_compatibility"));
+            kv.extend(key(2, "steamos_compatibility"));
+            kv.extend(steamos.to_le_bytes());
+            kv.push(8);
+        }
+        kv.extend([8, 8, 8]);
+        kv
+    }
+
+    fn string_table_bytes() -> Vec<u8> {
+        TEST_STRINGS.iter().flat_map(|s| s.bytes().chain([0])).collect()
+    }
+
+    fn build_appinfo_with_platforms(apps: &[TestApp]) -> Vec<u8> {
         let mut body = Vec::new();
-        for (appid, name, kind, oslist, steamos) in apps {
+        for app in apps {
             let mut entry = vec![0u8; 4 + 4 + 8 + 20 + 4 + 20];
-            entry.extend(key(0, "appinfo"));
-            entry.extend(key(2, "appid"));
-            entry.extend((*appid as i32).to_le_bytes());
-            entry.extend(key(0, "common"));
-            entry.extend(key(1, "name"));
-            entry.extend(name.as_bytes());
-            entry.push(0);
-            entry.extend(key(1, "type"));
-            entry.extend(kind.as_bytes());
-            entry.push(0);
-            if let Some(oslist) = oslist {
-                entry.extend(key(1, "oslist"));
-                entry.extend(oslist.as_bytes());
-                entry.push(0);
-            }
-            if let Some(steamos) = steamos {
-                entry.extend(key(0, "steam_deck_compatibility"));
-                entry.extend(key(2, "steamos_compatibility"));
-                entry.extend(steamos.to_le_bytes());
-                entry.push(8);
-            }
-            entry.extend([8, 8, 8]);
-            body.extend(appid.to_le_bytes());
+            entry.extend(app_kv(app));
+            body.extend(app.0.to_le_bytes());
             body.extend((entry.len() as u32).to_le_bytes());
             body.extend(entry);
         }
@@ -398,11 +469,28 @@ pub mod tests {
         data.extend(1u32.to_le_bytes());
         data.extend(((16 + body.len()) as u64).to_le_bytes());
         data.extend(body);
-        data.extend((strings.len() as u32).to_le_bytes());
-        for s in strings {
-            data.extend(s.as_bytes());
-            data.push(0);
+        data.extend((TEST_STRINGS.len() as u32).to_le_bytes());
+        data.extend(string_table_bytes());
+        data
+    }
+
+    /// A shard like Steam's appinfo_XX.vdf. The index entries are filler, since they aren't read.
+    fn build_shard(apps: &[(u32, &str, &str)]) -> Vec<u8> {
+        let index = vec![0xAAu8; apps.len() * 80 + 2];
+        let strings = string_table_bytes();
+        let mut body = Vec::new();
+        for &(appid, name, kind) in apps {
+            body.extend([0x55u8; 20]);
+            body.extend(app_kv(&(appid, name, kind, None, None)));
         }
+        let mut data = APPINFO_MAGIC_SHARD.to_le_bytes().to_vec();
+        for n in [1, 0, 256, apps.len(), index.len(), TEST_STRINGS.len(), strings.len(), body.len()] {
+            data.extend((n as u32).to_le_bytes());
+        }
+        data.extend([0u8; 8]);
+        data.extend(index);
+        data.extend(strings);
+        data.extend(body);
         data
     }
 
@@ -495,6 +583,33 @@ pub mod tests {
         for len in [0, 3, 12, 40, 70] {
             assert!(parse_appinfo(&data[..len]).is_err(), "len {len}");
         }
+    }
+
+    #[test]
+    fn appinfo_reads_shards() {
+        let apps = parse_appinfo(&build_shard(&[(10, "CS", "Game"), (20, "Proton", "Tool")])).unwrap();
+        assert_eq!(apps[&10], ("CS".to_string(), "game".to_string(), GameOs::default()));
+        assert_eq!(apps[&20].1, "tool");
+        assert!(parse_appinfo(&build_shard(&[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn truncated_shard_is_an_error() {
+        let data = build_shard(&[(10, "A", "game")]);
+        for len in [3, 20, 44, 100, data.len() - 1] {
+            assert!(parse_appinfo(&data[..len]).is_err(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn library_reads_shards_over_old_appinfo() {
+        let root = fake_steam();
+        write(root.join("appcache/appinfo/appinfo_00.vdf"), build_shard(&[(1, "Alpha (shard)", "game")]));
+        write(root.join("appcache/appinfo/appinfo_01.vdf"), build_shard(&[(2, "Beta (shard)", "game")]));
+        write(root.join("appcache/appinfo/notes.txt"), "not a shard");
+        let mut games = load_library(Some(&root), None).unwrap().games;
+        games.sort_by_key(|g| g.appid);
+        assert_eq!(games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Alpha (shard)", "Beta (shard)"]);
     }
 
     #[test]
